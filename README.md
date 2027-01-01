@@ -1,6 +1,6 @@
 # Payment Service On AWS Serverless Architecture
 
-AWS-based payment service infrastructure using Terraform, Lambda, API Gateway, and DynamoDB.
+AWS-based payment service: Stripe payment links, scheduled payments and webhooks on Go Lambdas, orchestrated with Step Functions and stored in DynamoDB. All infrastructure is Terraform.
 
 ## Overview
 
@@ -8,9 +8,30 @@ This service provides payment processing functionality using AWS serverless arch
 
 ## Architecture
 
-- **API Gateway**: REST API endpoints with API key authentication
-- **Lambda Functions**: Serverless compute for payment processing
-- **DynamoDB**: NoSQL database for payment records
+```mermaid
+flowchart LR
+    client["Client<br/>(API key)"] -->|POST /payments| apigw["API Gateway<br/>REST API"]
+    stripe["Stripe"] -->|POST /webhook/stripe| apigw
+    apigw --> create["create_payment<br/>Lambda (Go)"]
+    apigw --> hook["stripe_webhook<br/>Lambda (Go)"]
+    create -->|"transactional write<br/>(idempotent)"| ddb[("DynamoDB<br/>payments")]
+    create -->|"immediate: create link"| stripe
+    create -->|"scheduledAt set"| sfn["Step Functions<br/>wait until scheduledAt"]
+    sfn --> step["step_handler<br/>Lambda (Go)"]
+    step -->|create link| stripe
+    step --> ddb
+    hook -->|"verify signature,<br/>update status"| ddb
+    ssm[("SSM Parameter Store<br/>per-company Stripe keys")] -.-> create
+    ssm -.-> step
+    ssm -.-> hook
+```
+
+- **API Gateway**: REST API; `POST /payments` requires an API key (usage plan), `POST /webhook/stripe` is verified by Stripe signature instead
+- **Lambda Functions (Go)**: `create_payment`, `step_handler` (scheduled payments) and `stripe_webhook`
+- **Step Functions**: waits until a payment's `scheduledAt`, then invokes `step_handler` to create the payment link, with retries and an error path
+- **DynamoDB**: payment records, written with conditional transactions so retries never create duplicates
+- **SSM Parameter Store**: per-company Stripe keys and webhook secrets
+- **S3**: Lambda build artifacts
 - **Terraform**: Infrastructure as Code for AWS resources
 - **Terraform Cloud**: Remote execution and state management with AWS OIDC
 - **GitHub Actions**: CI/CD trigger for Terraform Cloud runs
@@ -95,8 +116,11 @@ terraform plan
 .
 ├── api_gateway/          # API Gateway configuration
 ├── dynamodb/             # DynamoDB table definitions
-├── lambda/               # Lambda function code and configuration
-├── temp/                 # Temporary files and utilities
+├── lambda/               # Lambda functions (Go) and shared packages
+├── s3/                   # Lambda artifacts bucket
+├── scripts/              # Build and upload Lambda binaries
+├── ssm/                  # SSM parameters and read policy
+├── step_functions/       # Scheduled payment state machine
 ├── .pre-commit-config.yaml  # Pre-commit hooks configuration
 ├── .tflint.hcl          # TFLint configuration
 ├── main.tf              # Main Terraform configuration
@@ -201,13 +225,10 @@ git commit --no-verify -m "your message"
 - `.tflint.hcl` - Terraform linting rules
 - `.git/hooks/commit-msg` - Commit message validator
 
-## Documentation
-
-- **[TERRAFORM.md](TERRAFORM.md)**: Auto-generated Terraform documentation
-
 ## API Endpoints
 
-- `POST /payments` - Create a new payment
+- `POST /payments` - Create one or more payments (API key required); with `scheduledAt`, the payment link is created at that time
+- `POST /webhook/stripe` - Stripe webhook events (Stripe signature verified)
 
 ## Environment Variables
 
